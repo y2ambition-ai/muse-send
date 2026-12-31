@@ -1,0 +1,116 @@
+diff --git a/esp32/main/CMakeLists.txt b/esp32/main/CMakeLists.txt
+index 9195749..87147e1 100644
+--- a/esp32/main/CMakeLists.txt
++++ b/esp32/main/CMakeLists.txt
+@@ -64,3 +64,3 @@ set(GADGET_SRCS
+ if(CONFIG_GADGET_SDK_TOKEN_CONSOLE)
+-    list(APPEND GADGET_SRCS "sdk_token_console.c")
++    list(APPEND GADGET_SRCS "sdk_token_console.c" "serial_chat.c")
+ endif()
+diff --git a/esp32/main/ble_server.c b/esp32/main/ble_server.c
+index d699d4c..34d995a 100644
+--- a/esp32/main/ble_server.c
++++ b/esp32/main/ble_server.c
+@@ -18,2 +18,3 @@
+ #include "ble_server.h"
++#include "sdk_token_console.h"
+ #include "adv_pace.h"
+@@ -246,2 +247,9 @@ static void provision_task(void *arg) {
+         && link_pairing_provisioning_session_valid(a->session_generation)) {
++        // Only a matching protected network, never override an explicit
++        // proxy (including off) supplied by the phone.
++        if (!a->proxy_present && a->ssid && a->password && *a->password &&
++            config_setup_state() == CONFIG_SETUP_UNSET && sdk_setup_proxy(a->ssid, &a->proxy)) {
++            a->proxy_present = true;
++            ESP_LOGI(TAG, "provision_v2: using staged proxy");
++        }
+         s_cb.on_provision(a->ssid ? a->ssid : "",
+@@ -261,2 +269,3 @@ static void provision_task(void *arg) {
+                           a->session_generation);
++        if (config_setup_complete()) sdk_setup_proxy_clear();
+     }
+diff --git a/esp32/main/sdk_token_console.c b/esp32/main/sdk_token_console.c
+index d416774..1f184b6 100644
+--- a/esp32/main/sdk_token_console.c
++++ b/esp32/main/sdk_token_console.c
+@@ -20,2 +20,3 @@
+ #include "sdk_token_console.h"
++#include "serial_chat.h"
+ #if CONFIG_HOMEHUB_PAIR_CONFIRM_CONSOLE
+@@ -39,2 +40,3 @@
+ #include "identity.h"
++#include "config_store.h"
+ #include "wifi_known.h"
+@@ -67,4 +69,26 @@ static const char *TAG = "link.sdk_token";
+ 
++// No saved SSID exists before the first successful setup. Keep one wired
++// override in RAM for this boot; the normal provision_v2 transaction saves it.
++static portMUX_TYPE setup_proxy_lock = portMUX_INITIALIZER_UNLOCKED;
++static char setup_ssid[WIFI_KNOWN_SSID_MAX + 1];
++static network_proxy_config_t setup_proxy;
++
++bool sdk_setup_proxy(const char *ssid, network_proxy_config_t *out) {
++    taskENTER_CRITICAL(&setup_proxy_lock);
++    bool match = setup_ssid[0] && !strcmp(ssid, setup_ssid);
++    if (match) *out = setup_proxy;
++    taskEXIT_CRITICAL(&setup_proxy_lock);
++    return match;
++}
++
++void sdk_setup_proxy_clear(void) {
++    taskENTER_CRITICAL(&setup_proxy_lock);
++    memset(setup_ssid, 0, sizeof(setup_ssid));
++    memset(&setup_proxy, 0, sizeof(setup_proxy));
++    taskEXIT_CRITICAL(&setup_proxy_lock);
++}
++
+ static bool proxy_command(const char *line) {
+-    const char *prefix = "wifi_proxy=";
++    bool stage = !strncmp(line, "setup_proxy=", sizeof("setup_proxy=") - 1);
++    const char *prefix = stage ? "setup_proxy=" : "wifi_proxy=";
+     if (strncmp(line, prefix, strlen(prefix))) return false;
+@@ -77,3 +101,14 @@ static bool proxy_command(const char *line) {
+         || strlen(ssid->valuestring) > WIFI_KNOWN_SSID_MAX) goto done;
+-    if (object) {
++    if (stage) {
++        if (config_setup_state() != CONFIG_SETUP_UNSET || !object ||
++            !network_proxy_parse(object, &proxy) || proxy.type == NETWORK_PROXY_OFF ||
++            proxy.username[0] || proxy.password[0]) goto done;
++        taskENTER_CRITICAL(&setup_proxy_lock);
++        strcpy(setup_ssid, ssid->valuestring);
++        setup_proxy = proxy;
++        taskEXIT_CRITICAL(&setup_proxy_lock);
++        network_proxy_config_t readback;
++        result = sdk_setup_proxy(ssid->valuestring, &readback) && network_proxy_equal(&readback, &proxy)
++                 ? "staged" : "error readback";
++    } else if (object) {
+         if (!network_proxy_parse(object, &proxy)) goto done;
+@@ -122,3 +157,3 @@ done:
+     network_proxy_delete_json(root);
+-    if (result) printf("@wifi_proxy %s\n", result);
++    if (result) printf("@%s %s\n", stage ? "setup_proxy" : "wifi_proxy", result);
+     fflush(stdout);
+@@ -209,3 +244,6 @@ static void feed(line_reader_t *r, char c) {
+     // reader: never a word another path relays.
+-    if (!r->overflow && r->buf[0] == '>' && !muse_local_press_console(r->buf + 1)) sdk_token_console_command(r->buf + 1);
++    if (!r->overflow && r->buf[0] == '>' && !memchr(r->buf, 0, r->len)
++        && !serial_chat_command(r->buf + 1) && !muse_local_press_console(r->buf + 1)) {
++        sdk_token_console_command(r->buf + 1);
++    }
+     network_proxy_wipe(r->buf, sizeof(r->buf));
+@@ -243,3 +281,3 @@ void sdk_token_console_start(void) {
+         uart_vfs_dev_use_driver(CONFIG_ESP_CONSOLE_UART_NUM);
+-        xTaskCreate(uart_task, "sdk_token_uart", 4096, NULL, 3, NULL);
++        xTaskCreate(uart_task, "sdk_token_uart", 8192, NULL, 3, NULL);
+     } else {
+diff --git a/esp32/main/sdk_token_console.h b/esp32/main/sdk_token_console.h
+index af335bd..c061ec1 100644
+--- a/esp32/main/sdk_token_console.h
++++ b/esp32/main/sdk_token_console.h
+@@ -19,2 +19,6 @@
+ #include <stdbool.h>
++#include "network_proxy.h"
++
++bool sdk_setup_proxy(const char *ssid, network_proxy_config_t *out);
++void sdk_setup_proxy_clear(void);
+ 

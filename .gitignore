@@ -1,0 +1,23 @@
+# Local credentials, device state and flash dumps
+.env
+.env.*
+*.env
+*.env.*
+!*.example
+muse-sdk-token.env
+muse-mac-state.json*
+*.bin
+.private/
+
+# Go and firmware outputs
+bin/
+dist/
+.tools/
+build/
+build-*/
+cli/muse-send
+pairing/provision/muse-esp32-provision
+*.test
+*.out
+.DS_Store
+*.log
